@@ -46,11 +46,13 @@ that row until the game is ready to play:
  ◐ Hollow Knight      downloading ███████░░░░░░░░░  40%   5.6G/14.0G   18.2M/s
 ```
 
-stui reads progress from the game's `appmanifest_<id>.acf`
-(`BytesDownloaded`/`BytesToDownload`, `BytesStaged`/`BytesToStage`,
-`StateFlags`), so it also shows updates and installs started from Steam itself,
-and paused or queued downloads. Steam saves these numbers every few seconds,
-so the bar moves in steps. If you close stui, the download carries on in Steam.
+Steam only rewrites a game's `appmanifest_<id>.acf` byte counts at the start,
+on pause and when it finishes. So stui measures the live size of
+`steamapps/downloading/<id>/`, where Steam assembles the game files, against
+the manifest's `BytesToStage`. This runs on a background thread and slows down
+if the folder is slow to measure. `StateFlags` say whether a game is busy, so
+installs and updates started from Steam itself show up too, along with paused
+and queued downloads. If you close stui, the download carries on in Steam.
 
 ## Uninstalled games (Steam Web API key)
 

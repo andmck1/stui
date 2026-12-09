@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -124,6 +125,7 @@ class Game:
     dl_total: int = 0
     stage_done: int = 0
     stage_total: int = 0
+    dir_bytes: int = 0               # live size of steamapps/downloading/<appid>
 
     @property
     def installed(self) -> bool:
@@ -136,12 +138,18 @@ class Game:
         return self.local and (not self.flags & F_FULLY_INSTALLED
                                or bool(self.flags & F_BUSY))
 
+    def amounts(self) -> tuple[int, int]:
+        """(done, total) bytes of game files written to disk. Steam rarely
+        rewrites BytesStaged mid-download, so the live size of the
+        downloading folder is used when it's further along."""
+        if self.stage_total > 0:
+            return max(self.stage_done, self.dir_bytes), self.stage_total
+        return self.dl_done, self.dl_total
+
     @property
     def progress(self) -> float | None:
-        total = self.dl_total + self.stage_total
-        if total <= 0:
-            return None
-        return min(1.0, (self.dl_done + self.stage_done) / total)
+        done, total = self.amounts()
+        return min(1.0, done / total) if total > 0 else None
 
     @property
     def phase(self) -> str:
@@ -466,6 +474,68 @@ def filtered(games: list[Game], query: str, sort: str, view: str = "all") -> lis
 # Library: installed games + cached/synced owned games
 # --------------------------------------------------------------------------- #
 
+def download_dir(g: Game) -> Path:
+    return Path(g.library) / "steamapps" / "downloading" / g.appid
+
+
+def dir_size(path: Path) -> int:
+    total, stack = 0, [str(path)]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        else:
+                            total += e.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass  # files move around while Steam works
+        except OSError:
+            pass
+    return total
+
+
+class DirWatcher:
+    """Sizes steamapps/downloading/<appid> folders on a background thread.
+
+    Steam only rewrites an appmanifest's byte counts at a few points (start,
+    pause, finish), but the downloading folder grows as game files are
+    written, so it's the live progress signal. Measuring a big folder can take
+    a while, so it runs off the UI thread and backs off if it's slow."""
+
+    def __init__(self):
+        self.sizes: dict[str, tuple[float, int]] = {}  # appid -> (time, bytes)
+        self._targets: dict[str, Path] = {}
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def watch(self, targets: dict[str, Path]) -> None:
+        with self._lock:
+            self._targets = dict(targets)
+            for appid in list(self.sizes):
+                if appid not in targets:
+                    del self.sizes[appid]
+            if targets and self._thread is None:
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                targets = dict(self._targets)
+                if not targets:
+                    self._thread = None
+                    return
+            started = time.time()
+            for appid, path in targets.items():
+                size = dir_size(path)
+                with self._lock:
+                    if appid in self._targets:
+                        self.sizes[appid] = (time.time(), size)
+            time.sleep(max(1.0, 2 * (time.time() - started)))
+
+
 class Library:
     PENDING_TIMEOUT = 300  # seconds to wait for the user to confirm in Steam
 
@@ -475,13 +545,17 @@ class Library:
         self.installed = load_games(root, include_tools, self.stats)
         self.loaded_at = time.time()
         self.speeds: dict[str, float] = {}             # appid -> bytes/s (smoothed)
-        self._samples: dict[str, tuple[float, int]] = {}
+        self._samples: dict[str, tuple[float, int, bool]] = {}  # (time, bytes, from_dir)
         self.pending: dict[str, float] = {}            # install requested, no manifest yet
+        self.watcher = DirWatcher()
+        self._best: dict[str, int] = {}                # appid -> max downloading-dir size
         self.key, self.sid = api_key(), steam_id(root)
         self.owned: list[dict] = []
         self.fetched = 0.0
         self.sync: Sync | None = None
         self.error: str | None = None
+        self._seed_progress()
+        self.watcher.watch({g.appid: download_dir(g) for g in self.installed if g.busy})
         if self.key and self.sid:
             self.fetched, self.owned = load_cache(self.sid)
             if refresh or time.time() - self.fetched > CACHE_MAX_AGE:
@@ -507,23 +581,41 @@ class Library:
             if not g.busy:
                 self.speeds.pop(g.appid, None)
                 self._samples.pop(g.appid, None)
+                self._best.pop(g.appid, None)
                 continue
-            done = g.dl_done + g.stage_done
+            t, from_dir = now, False
+            sample = self.watcher.sizes.get(g.appid)
+            if sample:
+                # never go backwards: the folder shrinks as files are committed
+                self._best[g.appid] = max(self._best.get(g.appid, 0), sample[1])
+                g.dir_bytes, t, from_dir = self._best[g.appid], sample[0], True
+            done = g.amounts()[0]
             prev = self._samples.get(g.appid)
-            if prev is None or done < prev[1]:
-                self._samples[g.appid] = (now, done)
+            # only measure speed between two readings of the same kind: the first
+            # folder reading after manifest-only data is a jump, not a rate
+            if prev is None or done < prev[1] or prev[2] != from_dir:
+                self._samples[g.appid] = (t, done, from_dir)
             elif done > prev[1]:
-                rate = (done - prev[1]) / max(now - prev[0], 0.001)
+                rate = (done - prev[1]) / max(t - prev[0], 0.001)
                 old_rate = self.speeds.get(g.appid)
                 self.speeds[g.appid] = rate if old_rate is None else 0.6 * rate + 0.4 * old_rate
-                self._samples[g.appid] = (now, done)
+                self._samples[g.appid] = (t, done, from_dir)
             elif now - prev[0] > 20:        # no progress written for a while
                 self.speeds.pop(g.appid, None)
         for appid, t in list(self.pending.items()):
             if now - t > self.PENDING_TIMEOUT:
                 del self.pending[appid]
+        self.watcher.watch({g.appid: download_dir(g) for g in self.installed if g.busy})
         self._merge()
         return finished
+
+    def _seed_progress(self) -> None:
+        """Size any downloading folders once up front, so the first frame (and
+        -l output) shows real progress instead of the manifest's stale 0%."""
+        for g in self.installed:
+            if g.busy:
+                g.dir_bytes = self._best[g.appid] = dir_size(download_dir(g))
+                self._samples[g.appid] = (time.time(), g.amounts()[0], True)
 
     @property
     def active(self) -> bool:
@@ -584,8 +676,8 @@ def progress_text(g: Game, speed: float | None, width: int) -> str:
         return g.phase[:width]
     label = f"{g.phase:<12}"
     tail = f" {pct * 100:3.0f}%"
-    done = g.dl_done + g.stage_done
-    sizes = f" {fmt_size(done) if done else '0B':>6}/{fmt_size(g.dl_total + g.stage_total):<6}"
+    done, total = g.amounts()
+    sizes = f" {fmt_size(done) if done else '0B':>6}/{fmt_size(total):<6}"
     spd = f" {fmt_speed(speed) if g.phase != 'paused' else '':>9}"
     for parts in ((label, sizes, spd), (label, "", spd), (label, "", ""), ("", "", "")):
         bar_w = width - sum(map(len, parts)) - len(tail)
