@@ -663,6 +663,29 @@ class Library:
 HELP = "⏎ play/install  ↑↓ ^N^P move  Tab sort  ^T view  ^R sync  ^U clear  Esc quit"
 BAR_FULL, BAR_EMPTY = "█", "░"
 
+# stui's own wordmark, drawn with a left-to-right colour gradient
+BANNER = [
+    "█▀▀ ▀█▀ █ █ █",
+    "▀▀█  █  █ █ █",
+    "▀▀▀  ▀  ▀▀▀ ▀",
+]
+BANNER_TAG = "your steam library, in a terminal"
+BANNER_MIN_H = 16                       # hide the banner in short windows
+GRADIENT_256 = [51, 45, 39, 33, 27, 63, 99, 135]   # cyan -> blue -> violet
+GRADIENT_8 = [curses.COLOR_CYAN, curses.COLOR_BLUE, curses.COLOR_MAGENTA]
+
+
+def draw_banner(stdscr, w: int, pairs: list[int], dim: int) -> None:
+    width = max(len(r) for r in BANNER)
+    for y, row in enumerate(BANNER):
+        for x, ch in enumerate(row):
+            if ch != " " and x + 2 < w - 1:
+                pair = pairs[min(len(pairs) - 1, x * len(pairs) // width)] if pairs else 0
+                stdscr.addstr(y, x + 2, ch, curses.color_pair(pair) | curses.A_BOLD)
+    tag_x = width + 5
+    if tag_x + len(BANNER_TAG) < w - 1:
+        stdscr.addnstr(1, tag_x, BANNER_TAG, w - 1 - tag_x, dim)
+
 
 def fmt_speed(bps: float | None) -> str:
     return f"{fmt_size(int(bps))}/s" if bps else ""
@@ -689,7 +712,8 @@ def progress_text(g: Game, speed: float | None, width: int) -> str:
     return f"{lab}{BAR_FULL * filled}{BAR_EMPTY * (bar_w - filled)}{tail}{sz}{sp}"[:width]
 
 
-def tui(stdscr, lib: Library, sort: str, view: str, dry_run: bool = False) -> Game | None:
+def tui(stdscr, lib: Library, sort: str, view: str, dry_run: bool = False,
+        banner: bool = True) -> Game | None:
     curses.curs_set(1)
     curses.use_default_colors()
     try:
@@ -701,6 +725,12 @@ def tui(stdscr, lib: Library, sort: str, view: str, dry_run: bool = False) -> Ga
         curses.init_pair(1, curses.COLOR_CYAN, -1)    # accents
         curses.init_pair(2, curses.COLOR_GREEN, -1)   # installed marker / bar
         curses.init_pair(3, curses.COLOR_YELLOW, -1)  # in progress
+    grad = []
+    if has_color:
+        colours = GRADIENT_256 if curses.COLORS >= 256 else GRADIENT_8
+        for i, c in enumerate(colours):
+            curses.init_pair(10 + i, c, -1)
+            grad.append(10 + i)
     accent = curses.color_pair(1) | curses.A_BOLD if has_color else curses.A_BOLD
     green = curses.color_pair(2) if has_color else curses.A_BOLD
     yellow = curses.color_pair(3) if has_color else curses.A_BOLD
@@ -734,7 +764,8 @@ def tui(stdscr, lib: Library, sort: str, view: str, dry_run: bool = False) -> Ga
             keep = None
         sel = max(0, min(sel, len(items) - 1))
         h, w = stdscr.getmaxyx()
-        list_h = max(1, h - 4)
+        y0 = len(BANNER) + 1 if banner and h >= BANNER_MIN_H else 0
+        list_h = max(1, h - 4 - y0)
         if sel < top:
             top = sel
         elif sel >= top + list_h:
@@ -747,16 +778,18 @@ def tui(stdscr, lib: Library, sort: str, view: str, dry_run: bool = False) -> Ga
         title = (f" stui  {len(items)} shown · {n_inst}/{len(lib.games)} installed"
                  + (f" · {n_busy} downloading" if n_busy else "")
                  + f"  sort:{sort}  view:{view} ")
-        stdscr.addnstr(0, 0, title, w - 1, accent)
+        if y0:
+            draw_banner(stdscr, w, grad, dim)
+        stdscr.addnstr(y0, 0, title, w - 1, accent)
         status = lib.status
         if status and len(title) + len(status) + 2 < w:
-            stdscr.addnstr(0, w - len(status) - 2, status, len(status), dim)
+            stdscr.addnstr(y0, w - len(status) - 2, status, len(status), dim)
         cols = _layout(w)
         name_w, right_w = cols[0], sum(cols[1:]) + 2
-        stdscr.addnstr(1, 0, _row(cols, " ", "GAME", "PLAYED", "LAST", "SIZE"),
+        stdscr.addnstr(y0 + 1, 0, _row(cols, " ", "GAME", "PLAYED", "LAST", "SIZE"),
                        w - 1, dim | curses.A_UNDERLINE)
         for i, g in enumerate(items[top:top + list_h]):
-            idx, y = top + i, 2 + i
+            idx, y = top + i, y0 + 2 + i
             pending = g.appid in lib.pending
             selected = idx == sel
             if g.busy or pending:
@@ -787,7 +820,7 @@ def tui(stdscr, lib: Library, sort: str, view: str, dry_run: bool = False) -> Ga
             if g.installed:
                 stdscr.addnstr(y, 1, "●", 1, attr | (0 if selected else green))
         if not items:
-            stdscr.addnstr(2, 2, "no matches", w - 3, dim)
+            stdscr.addnstr(y0 + 2, 2, "no matches", w - 3, dim)
         stdscr.addnstr(h - 2, 0, msg or HELP, w - 1, accent if msg else dim)
         prompt = "> " + query
         stdscr.addnstr(h - 1, 0, prompt, w - 1, accent)
@@ -897,6 +930,8 @@ def main() -> int:
     ap.add_argument("--set-key", metavar="KEY",
                     help="save a Steam Web API key (https://steamcommunity.com/dev/apikey)")
     ap.add_argument("--steam-root", help="Steam install dir (default: auto-detect)")
+    ap.add_argument("-B", "--no-banner", action="store_true",
+                    help="hide the wordmark (also: STUI_NO_BANNER=1)")
     ap.add_argument("-n", "--dry-run", action="store_true",
                     help="print what would happen instead of doing it")
     args = ap.parse_args()
@@ -952,7 +987,8 @@ def main() -> int:
         game = hits[0]
     else:
         os.environ.setdefault("ESCDELAY", "25")
-        game = curses.wrapper(tui, lib, args.sort, view, args.dry_run)
+        banner = not (args.no_banner or os.environ.get("STUI_NO_BANNER"))
+        game = curses.wrapper(tui, lib, args.sort, view, args.dry_run, banner)
         if not game:
             return 0
 

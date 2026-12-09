@@ -20,6 +20,7 @@ stui -i / -u         # only installed / only uninstalled
 stui -r              # re-fetch owned games now
 stui -a              # include Proton / Steam runtimes / other tools
 stui -n              # dry run: print instead of launching/installing
+stui -B              # hide the wordmark (or STUI_NO_BANNER=1)
 ```
 
 | Key | Action |
