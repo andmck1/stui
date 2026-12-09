@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""stui - a tiny terminal launcher for your installed Steam games.
+"""stui - a tiny terminal launcher for your Steam games.
 
-Reads the local Steam library (libraryfolders.vdf + appmanifest_*.acf), pulls
-playtime / last-played from userdata, and launches via steam://rungameid/<id>.
+Reads the local Steam library (libraryfolders.vdf + appmanifest_*.acf) and
+playtime / last-played from userdata. With a Steam Web API key it also lists
+games you own but haven't installed (GetOwnedGames, cached in ~/.cache/stui).
+Launches via steam://rungameid/<id>, installs via steam://install/<id>.
 Standard library only.
 """
 
@@ -99,6 +101,7 @@ class Game:
     last_played: int = 0
     playtime_min: int = 0
     library: str = ""
+    installed: bool = True
 
 
 def find_steam_root(override: str | None = None) -> Path | None:
@@ -174,10 +177,149 @@ def load_games(root: Path, include_tools: bool = False) -> list[Game]:
     return list(games.values())
 
 
-def launch(appid: str) -> None:
-    cmd = ["steam", f"steam://rungameid/{appid}"]
-    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+# --------------------------------------------------------------------------- #
+# Owned (incl. uninstalled) games via the Steam Web API, cached on disk
+# --------------------------------------------------------------------------- #
+
+STEAMID64_BASE = 76561197960265728
+CACHE_MAX_AGE = 3600  # seconds before a background refresh
+API_URL = ("https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/"
+           "?key={key}&steamid={sid}&include_appinfo=1&include_played_free_games=1"
+           "&format=json")
+
+
+def _xdg(var: str, default: str) -> Path:
+    return Path(os.environ.get(var) or default).expanduser() / "stui"
+
+
+CONFIG_DIR = _xdg("XDG_CONFIG_HOME", "~/.config")
+CACHE_DIR = _xdg("XDG_CACHE_HOME", "~/.cache")
+KEY_FILE = CONFIG_DIR / "api_key"
+
+
+def api_key() -> str | None:
+    key = os.environ.get("STEAM_API_KEY")
+    if not key:
+        try:
+            key = KEY_FILE.read_text().strip()
+        except OSError:
+            key = None
+    return key or None
+
+
+def save_api_key(key: str) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(key.strip() + "\n")
+
+
+def steam_id(root: Path) -> str | None:
+    """SteamID64 of the most recent local login (or $STEAM_ID)."""
+    if os.environ.get("STEAM_ID"):
+        return os.environ["STEAM_ID"]
+    users = ci_get(read_vdf(root / "config" / "loginusers.vdf"), "users") or {}
+    ids = [sid for sid in users if sid.isdigit()]
+    for sid in ids:
+        if str(ci_get(users[sid], "MostRecent")) == "1":
+            return sid
+    if ids:
+        return ids[0]
+    for d in (root / "userdata").glob("*"):  # account id -> steamid64
+        if d.name.isdigit() and d.name != "0":
+            return str(int(d.name) + STEAMID64_BASE)
+    return None
+
+
+def fetch_owned(key: str, sid: str, timeout: float = 10) -> list[dict]:
+    import json
+    import urllib.request
+    url = API_URL.format(key=key, sid=sid)
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        data = json.load(r)
+    resp = data.get("response", {})
+    if "games" not in resp:
+        raise RuntimeError("no games returned (is 'Game details' private on your profile?)")
+    return resp["games"]
+
+
+def _cache_file(sid: str) -> Path:
+    return CACHE_DIR / f"owned-{sid}.json"
+
+
+def load_cache(sid: str) -> tuple[float, list[dict]]:
+    import json
+    try:
+        data = json.loads(_cache_file(sid).read_text())
+        return float(data["fetched"]), list(data["games"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0.0, []
+
+
+def save_cache(sid: str, games: list[dict]) -> None:
+    import json
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = _cache_file(sid).with_suffix(".tmp")
+    tmp.write_text(json.dumps({"fetched": time.time(), "games": games}))
+    tmp.replace(_cache_file(sid))
+
+
+def merge_owned(installed: list[Game], owned: list[dict]) -> list[Game]:
+    by_id = {g.appid: Game(**vars(g)) for g in installed}
+    for o in owned:
+        appid = str(o.get("appid", ""))
+        if not appid:
+            continue
+        lp, pt = _int(o.get("rtime_last_played")), _int(o.get("playtime_forever"))
+        if appid in by_id:
+            g = by_id[appid]
+            g.last_played, g.playtime_min = max(g.last_played, lp), max(g.playtime_min, pt)
+        else:
+            by_id[appid] = Game(appid, o.get("name") or f"App {appid}", 0, lp, pt,
+                                installed=False)
+    return list(by_id.values())
+
+
+class Sync:
+    """Fetches owned games on a background thread and updates the cache."""
+
+    def __init__(self, key: str, sid: str):
+        import threading
+        self.owned: list[dict] | None = None
+        self.error: str | None = None
+        self._t = threading.Thread(target=self._run, args=(key, sid), daemon=True)
+        self._t.start()
+
+    def _run(self, key: str, sid: str) -> None:
+        try:
+            owned = fetch_owned(key, sid)
+            save_cache(sid, owned)
+            self.owned = owned
+        except Exception as e:  # network, auth, json...
+            msg = str(e)
+            if "403" in msg or "401" in msg:
+                msg = "API key rejected"
+            self.error = msg.replace(key, "***")
+
+    @property
+    def running(self) -> bool:
+        return self._t.is_alive()
+
+    def wait(self) -> None:
+        self._t.join()
+
+
+def run_steam(url: str) -> None:
+    subprocess.Popen(["steam", url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def launch(appid: str) -> None:
+    run_steam(f"steam://rungameid/{appid}")
+
+
+def install(appid: str) -> None:
+    run_steam(f"steam://install/{appid}")  # opens Steam's install dialog
 
 
 # --------------------------------------------------------------------------- #
@@ -238,7 +380,14 @@ SORTS = {
 }
 
 
-def filtered(games: list[Game], query: str, sort: str) -> list[Game]:
+VIEWS = ["all", "installed", "not installed"]
+
+
+def filtered(games: list[Game], query: str, sort: str, view: str = "all") -> list[Game]:
+    if view == "installed":
+        games = [g for g in games if g.installed]
+    elif view == "not installed":
+        games = [g for g in games if not g.installed]
     base = sorted(games, key=SORTS[sort])
     if not query:
         return base
@@ -248,13 +397,70 @@ def filtered(games: list[Game], query: str, sort: str) -> list[Game]:
 
 
 # --------------------------------------------------------------------------- #
+# Library: installed games + cached/synced owned games
+# --------------------------------------------------------------------------- #
+
+class Library:
+    def __init__(self, root: Path, include_tools: bool = False, refresh: bool = False):
+        self.installed = load_games(root, include_tools)
+        self.key, self.sid = api_key(), steam_id(root)
+        self.owned: list[dict] = []
+        self.fetched = 0.0
+        self.sync: Sync | None = None
+        self.error: str | None = None
+        if self.key and self.sid:
+            self.fetched, self.owned = load_cache(self.sid)
+            if refresh or time.time() - self.fetched > CACHE_MAX_AGE:
+                self.start_sync()
+        self._merge()
+
+    def _merge(self) -> None:
+        self.games = merge_owned(self.installed, self.owned) if self.owned \
+            else list(self.installed)
+
+    def start_sync(self) -> None:
+        if self.key and self.sid and not self.sync:
+            self.error = None
+            self.sync = Sync(self.key, self.sid)
+
+    def poll(self) -> bool:
+        """Pick up a finished sync. Returns True if anything changed."""
+        if not self.sync or self.sync.running:
+            return False
+        s, self.sync = self.sync, None
+        if s.owned is not None:
+            self.owned, self.fetched = s.owned, time.time()
+            self._merge()
+        else:
+            self.error = s.error
+        return True
+
+    def wait(self) -> None:
+        if self.sync:
+            self.sync.wait()
+            self.poll()
+
+    @property
+    def status(self) -> str:
+        if not self.key:
+            return "installed only (stui --set-key for full library)"
+        if not self.sid:
+            return "installed only (no Steam login found)"
+        if self.sync:
+            return "syncing…"
+        if self.error:
+            return f"sync failed: {self.error}"
+        return f"synced {fmt_ago(int(self.fetched))}" if self.fetched else ""
+
+
+# --------------------------------------------------------------------------- #
 # TUI
 # --------------------------------------------------------------------------- #
 
-HELP = "type to filter  ↑↓/^N^P move  ⏎ launch  Tab sort  ^U clear  Esc quit"
+HELP = "⏎ play/install  ↑↓ ^N^P move  Tab sort  ^T view  ^R sync  ^U clear  Esc quit"
 
 
-def tui(stdscr, games: list[Game], sort: str) -> str | None:
+def tui(stdscr, lib: Library, sort: str, view: str) -> Game | None:
     curses.curs_set(1)
     curses.use_default_colors()
     try:
@@ -264,16 +470,21 @@ def tui(stdscr, games: list[Game], sort: str) -> str | None:
     has_color = curses.has_colors()
     if has_color:
         curses.init_pair(1, curses.COLOR_CYAN, -1)    # accents
-        curses.init_pair(2, -1, -1)                   # dim fallback
+        curses.init_pair(2, curses.COLOR_GREEN, -1)   # installed marker
     accent = curses.color_pair(1) | curses.A_BOLD if has_color else curses.A_BOLD
+    mark_attr = curses.color_pair(2) if has_color else curses.A_BOLD
     dim = curses.A_DIM
 
     sort_names = list(SORTS)
     query, sel, top = "", 0, 0
-    now = time.time()
+    keep: str | None = None  # appid to keep selected across list rebuilds
 
     while True:
-        items = filtered(games, query, sort)
+        now = time.time()
+        items = filtered(lib.games, query, sort, view)
+        if keep is not None:
+            sel = next((i for i, g in enumerate(items) if g.appid == keep), sel)
+            keep = None
         sel = max(0, min(sel, len(items) - 1))
         h, w = stdscr.getmaxyx()
         list_h = max(1, h - 4)
@@ -281,40 +492,54 @@ def tui(stdscr, games: list[Game], sort: str) -> str | None:
             top = sel
         elif sel >= top + list_h:
             top = sel - list_h + 1
+        top = max(0, min(top, max(0, len(items) - list_h)))
 
         stdscr.erase()
-        # header
-        title = f" stui  {len(items)}/{len(games)}  sort:{sort} "
+        # header: counts/sort/view on the left, sync status on the right
+        n_inst = sum(g.installed for g in lib.games)
+        title = (f" stui  {len(items)} shown · {n_inst}/{len(lib.games)} installed"
+                 f"  sort:{sort}  view:{view} ")
         stdscr.addnstr(0, 0, title, w - 1, accent)
-        # column headings
+        status = lib.status
+        if status and len(title) + len(status) + 2 < w:
+            stdscr.addnstr(0, w - len(status) - 2, status, len(status), dim)
         cols = _layout(w)
-        hdr = _row(cols, "GAME", "PLAYED", "LAST", "SIZE")
-        stdscr.addnstr(1, 0, hdr, w - 1, dim | curses.A_UNDERLINE)
-        # rows
+        stdscr.addnstr(1, 0, _row(cols, " ", "GAME", "PLAYED", "LAST", "SIZE"),
+                       w - 1, dim | curses.A_UNDERLINE)
         for i, g in enumerate(items[top:top + list_h]):
             idx = top + i
-            line = _row(cols, g.name, fmt_hours(g.playtime_min),
-                        fmt_ago(g.last_played, now), fmt_size(g.size))
-            attr = curses.A_REVERSE if idx == sel else curses.A_NORMAL
+            line = _row(cols, " ", g.name, fmt_hours(g.playtime_min),
+                        fmt_ago(g.last_played, now),
+                        fmt_size(g.size) if g.installed else "-")
+            attr = curses.A_NORMAL if g.installed else dim
+            if idx == sel:
+                attr = curses.A_REVERSE
             stdscr.addnstr(2 + i, 0, line.ljust(w - 1), w - 1, attr)
+            if g.installed:
+                stdscr.addnstr(2 + i, 1, "●", 1, attr | (0 if idx == sel else mark_attr))
         if not items:
             stdscr.addnstr(2, 2, "no matches", w - 3, dim)
-        # footer
         stdscr.addnstr(h - 2, 0, HELP, w - 1, dim)
         prompt = "> " + query
         stdscr.addnstr(h - 1, 0, prompt, w - 1, accent)
         stdscr.move(h - 1, min(len(prompt), w - 1))
         stdscr.refresh()
 
+        # poll for the background sync while it runs; otherwise block on input
+        stdscr.timeout(150 if lib.sync else -1)
         try:
             ch = stdscr.get_wch()
         except curses.error:
+            if lib.poll() and items:
+                keep = items[sel].appid
             continue
         except KeyboardInterrupt:
             return None
+        if lib.poll() and items:
+            keep = items[sel].appid
 
         if ch in ("\n", "\r", curses.KEY_ENTER):
-            return items[sel].appid if items else None
+            return items[sel] if items else None
         if ch == "\x1b":                       # Esc: clear filter, else quit
             if query:
                 query, sel = "", 0
@@ -336,6 +561,11 @@ def tui(stdscr, games: list[Game], sort: str) -> str | None:
             step = -1 if ch == curses.KEY_BTAB else 1
             sort = sort_names[(sort_names.index(sort) + step) % len(sort_names)]
             sel = 0
+        elif ch == "\x14":                      # ^T cycle view
+            view = VIEWS[(VIEWS.index(view) + 1) % len(VIEWS)]
+            sel = 0
+        elif ch == "\x12":                      # ^R re-sync owned games
+            lib.start_sync()
         elif ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
             query, sel = query[:-1], 0
         elif ch == "\x15":                      # ^U
@@ -350,14 +580,14 @@ def tui(stdscr, games: list[Game], sort: str) -> str | None:
 
 def _layout(w: int) -> tuple[int, int, int, int]:
     played, last, size = 8, 10, 7
-    name = max(10, w - played - last - size - 6)
+    name = max(10, w - played - last - size - 8)
     return name, played, last, size
 
 
-def _row(cols, name, played, last, size) -> str:
+def _row(cols, mark, name, played, last, size) -> str:
     n, p, l, s = cols
     name = name if len(name) <= n else name[: n - 1] + "…"
-    return f" {name:<{n}} {played:>{p}} {last:>{l}} {size:>{s}}"
+    return f" {mark} {name:<{n}} {played:>{p}} {last:>{l}} {size:>{s}}"
 
 
 # --------------------------------------------------------------------------- #
@@ -365,51 +595,82 @@ def _row(cols, name, played, last, size) -> str:
 # --------------------------------------------------------------------------- #
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="stui", description="Launch installed Steam games.")
-    ap.add_argument("query", nargs="*", help="launch the best match directly (no TUI)")
+    ap = argparse.ArgumentParser(
+        prog="stui", description="Launch (or install) your Steam games.")
+    ap.add_argument("query", nargs="*", help="launch/install the best match directly (no TUI)")
     ap.add_argument("-l", "--list", action="store_true", help="print the library and exit")
     ap.add_argument("-s", "--sort", choices=list(SORTS), default="recent")
+    ap.add_argument("-i", "--installed", action="store_true", help="only installed games")
+    ap.add_argument("-u", "--uninstalled", action="store_true", help="only uninstalled games")
     ap.add_argument("-a", "--all", action="store_true",
                     help="include Proton, runtimes and other tools")
+    ap.add_argument("-r", "--refresh", action="store_true",
+                    help="re-fetch owned games from Steam now")
+    ap.add_argument("--set-key", metavar="KEY",
+                    help="save a Steam Web API key (https://steamcommunity.com/dev/apikey)")
     ap.add_argument("--steam-root", help="Steam install dir (default: auto-detect)")
     ap.add_argument("-n", "--dry-run", action="store_true",
-                    help="print what would be launched instead of launching")
+                    help="print what would happen instead of doing it")
     args = ap.parse_args()
+    view = "installed" if args.installed else "not installed" if args.uninstalled else "all"
 
     root = find_steam_root(args.steam_root)
     if not root:
         print("stui: couldn't find a Steam install (try --steam-root)", file=sys.stderr)
         return 1
-    games = load_games(root, include_tools=args.all)
-    if not games:
-        print(f"stui: no installed games found under {root}", file=sys.stderr)
+
+    if args.set_key:
+        save_api_key(args.set_key)
+        print(f"saved API key to {KEY_FILE}")
+        args.refresh = True
+
+    lib = Library(root, include_tools=args.all, refresh=args.refresh)
+
+    if args.set_key:
+        lib.wait()
+        if lib.error:
+            print(f"stui: sync failed: {lib.error}", file=sys.stderr)
+            return 1
+        print(f"synced {len(lib.owned)} owned games for {lib.sid}")
+        return 0
+
+    if not lib.games:
+        print(f"stui: no games found under {root}", file=sys.stderr)
         return 1
+
+    if args.list or args.query:
+        if not lib.fetched or args.refresh:
+            lib.wait()  # first run / explicit refresh: wait for the full library
+        if lib.error:
+            print(f"stui: sync failed: {lib.error} (showing cached/installed)",
+                  file=sys.stderr)
 
     if args.list:
         now = time.time()
-        for g in filtered(games, " ".join(args.query), args.sort):
-            print(f"{g.appid:>10}  {fmt_hours(g.playtime_min):>7}  "
-                  f"{fmt_ago(g.last_played, now):>10}  {fmt_size(g.size):>7}  {g.name}")
+        for g in filtered(lib.games, " ".join(args.query), args.sort, view):
+            print(f"{'●' if g.installed else ' '} {g.appid:>10}  "
+                  f"{fmt_hours(g.playtime_min):>7}  {fmt_ago(g.last_played, now):>10}  "
+                  f"{fmt_size(g.size) if g.installed else '-':>7}  {g.name}")
         return 0
 
     if args.query:
-        hits = filtered(games, " ".join(args.query), args.sort)
+        hits = filtered(lib.games, " ".join(args.query), args.sort, view)
         if not hits:
             print("stui: no match", file=sys.stderr)
             return 1
-        appid, name = hits[0].appid, hits[0].name
+        game = hits[0]
     else:
         os.environ.setdefault("ESCDELAY", "25")
-        appid = curses.wrapper(tui, games, args.sort)
-        if not appid:
+        game = curses.wrapper(tui, lib, args.sort, view)
+        if not game:
             return 0
-        name = next(g.name for g in games if g.appid == appid)
 
+    verb = "launch" if game.installed else "install"
     if args.dry_run:
-        print(f"would launch {name} ({appid})")
+        print(f"would {verb} {game.name} ({game.appid})")
     else:
-        print(f"launching {name} ({appid})")
-        launch(appid)
+        print(f"{verb}ing {game.name} ({game.appid})")
+        (launch if game.installed else install)(game.appid)
     return 0
 
 
