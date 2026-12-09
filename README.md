@@ -20,22 +20,43 @@ stui -i / -u         # only installed / only uninstalled
 stui -r              # re-fetch owned games now
 stui -a              # include Proton / Steam runtimes / other tools
 stui -n              # dry run: print instead of launching/installing
-stui -B              # hide the wordmark (or STUI_NO_BANNER=1)
 ```
 
-| Key | Action |
+stui is modal, like vim. It opens in normal mode; `/` starts a filter and
+`Enter` or `Esc` goes back to normal mode with the filter kept. `?` shows the
+keys inside stui.
+
+| Normal mode | Action |
+| --- | --- |
+| `j` `k` / `↓` `↑` | move |
+| `gg` / `G` | first / last game |
+| `Ctrl-D` `Ctrl-U` | half a page down / up |
+| `Ctrl-F` `Ctrl-B` | a page down / up |
+| `Enter` / `l` | play if installed, otherwise open Steam's install dialog (stui stays open to show progress) |
+| `/` | new filter |
+| `i` / `a` | edit the current filter |
+| `Esc` | clear the filter |
+| `s` `S` / `Tab` `Shift-Tab` | next / previous sort |
+| `t` | cycle view: all / installed / not installed |
+| `r` | re-sync owned games |
+| `?` | show the keys |
+| `q` | quit |
+
+| Filter mode | Action |
 | --- | --- |
 | type | fuzzy filter |
-| `↑` `↓` / `Ctrl-N` `Ctrl-P` | move |
-| `PgUp` `PgDn` `Home` `End` | jump |
-| `Enter` | play if installed, otherwise open Steam's install dialog (stui stays open to show progress) |
-| `Tab` / `Shift-Tab` | cycle sort |
-| `Ctrl-T` | cycle view: all / installed / not installed |
-| `Ctrl-R` | re-sync owned games |
-| `Ctrl-U` / `Ctrl-W` | clear filter / delete word |
-| `Esc` | clear filter, or quit if empty |
+| `Enter` / `Esc` | back to normal mode, keeping the filter |
+| `Backspace` on an empty filter | back to normal mode |
+| `Ctrl-U` / `Ctrl-W` | clear / delete a word |
+| `↓` `↑` / `Ctrl-N` `Ctrl-P` | move |
 
 Uninstalled games are dimmed and installed ones have a `●`.
+
+In kitty (or another terminal that speaks the kitty graphics protocol, like
+Ghostty) with a window at least 73 columns wide, the selected game's logo is
+shown to the right of the list. stui uses the `logo.png` Steam keeps in
+`appcache/librarycache` when there is one, and otherwise downloads it once
+from Steam's CDN into `~/.cache/stui/logos/`.
 
 ## Install progress
 

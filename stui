@@ -14,6 +14,7 @@ import argparse
 import curses
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -660,31 +661,216 @@ class Library:
 # TUI
 # --------------------------------------------------------------------------- #
 
-HELP = "⏎ play/install  ↑↓ ^N^P move  Tab sort  ^T view  ^R sync  ^U clear  Esc quit"
+# Modal, vim-style keys: normal mode moves and acts, filter mode (/ or i) types.
+HINT = {
+    "normal": "j/k move  ⏎ play  / filter  ? keys  q quit",
+    "filter": "type to filter  ⏎/Esc done  ^U clear  ^W word",
+}
+KEYS = [
+    ("normal mode", [
+        ("j k  ↓ ↑", "move down / up"),
+        ("gg  G", "first / last game"),
+        ("^d  ^u", "half a page down / up"),
+        ("^f  ^b", "a page down / up"),
+        ("⏎  l", "play, or install"),
+        ("/", "new filter"),
+        ("i  a", "edit the filter"),
+        ("Esc", "clear the filter"),
+        ("s  S  Tab", "next / previous sort"),
+        ("t", "cycle view: all / installed / not"),
+        ("r", "re-sync owned games"),
+        ("?", "show these keys"),
+        ("q", "quit"),
+    ]),
+    ("filter mode", [
+        ("type", "fuzzy filter"),
+        ("⏎  Esc", "back to normal mode"),
+        ("^u  ^w", "clear / delete a word"),
+        ("↓ ↑  ^n ^p", "move"),
+    ]),
+]
+
+
+def draw_keys(stdscr, h: int, w: int, accent: int, dim: int) -> None:
+    """The ? overlay: a box of keybindings centred on the screen, its sections
+    side by side when they fit (the SUPER+G popup is only ~22 rows tall)."""
+    blocks = []                              # (lines, width) per section
+    for title, keys in KEYS:
+        kw = max(len(k) for k, _ in keys) + 3
+        blocks.append(([(title, None)] + [(f"{k:<{kw}}", d) for k, d in keys],
+                       max(len(title), kw + max(len(d) for _, d in keys))))
+    gap = 4
+    if sum(bw for _, bw in blocks) + gap * (len(blocks) - 1) + 4 <= w:
+        cols = [(lines, bw) for lines, bw in blocks]
+    else:                                    # stack them
+        merged: list = []
+        for lines, _ in blocks:
+            merged += ([("", None)] if merged else []) + lines
+        cols = [(merged, max(bw for _, bw in blocks))]
+    bw = min(w, sum(c for _, c in cols) + gap * (len(cols) - 1) + 4)
+    bh = min(h, max(len(lines) for lines, _ in cols) + 4)
+    y0, x0 = (h - bh) // 2, (w - bw) // 2
+    for y in range(bh):
+        edge = "┌┐" if y == 0 else "└┘" if y == bh - 1 else "││"
+        fill = "─" if y in (0, bh - 1) else " "
+        stdscr.addnstr(y0 + y, x0, edge[0] + fill * (bw - 2) + edge[1], max(0, w - 1 - x0), dim)
+    stdscr.addnstr(y0, x0 + 2, " keys ", max(0, bw - 4), accent)
+    x = x0 + 2
+    for lines, cw in cols:
+        for i, (k, d) in enumerate(lines[: bh - 4]):
+            y, room = y0 + 2 + i, max(0, min(cw, x0 + bw - 2 - x))
+            if d is None:
+                stdscr.addnstr(y, x, k, room, accent)
+            else:
+                stdscr.addnstr(y, x, (k + d)[:room], room)
+                stdscr.addnstr(y, x, k.rstrip()[:room], room, curses.A_BOLD)
+        x += cw + gap
+    if bw > 20:
+        stdscr.addnstr(y0 + bh - 1, x0 + bw - 18, " any key closes ", 16, dim)
+
+
 BAR_FULL, BAR_EMPTY = "█", "░"
 
-# stui's own wordmark, drawn with a left-to-right colour gradient
-BANNER = [
-    "█▀▀ ▀█▀ █ █ █",
-    "▀▀█  █  █ █ █",
-    "▀▀▀  ▀  ▀▀▀ ▀",
-]
-BANNER_TAG = "your steam library, in a terminal"
-BANNER_MIN_H = 16                       # hide the banner in short windows
-GRADIENT_256 = [51, 45, 39, 33, 27, 63, 99, 135]   # cyan -> blue -> violet
-GRADIENT_8 = [curses.COLOR_CYAN, curses.COLOR_BLUE, curses.COLOR_MAGENTA]
+# Game logos, shown as images (kitty graphics protocol) in a panel right of
+# the list. Steam caches logo.png for some games under appcache/librarycache;
+# the rest are fetched once from Steam's CDN.
+LIST_W = 40                             # game list width when the logo panel is shown
+LOGO_MIN_W = 30                         # narrowest logo panel worth showing
+LOGO_MAX_W = 70
+LOGO_URL = "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/logo.png"
+LOGO_DIR = CACHE_DIR / "logos"
+LOGO_IMAGE_ID = 7351                    # our kitty image id, so we only ever replace our own
 
 
-def draw_banner(stdscr, w: int, pairs: list[int], dim: int) -> None:
-    width = max(len(r) for r in BANNER)
-    for y, row in enumerate(BANNER):
-        for x, ch in enumerate(row):
-            if ch != " " and x + 2 < w - 1:
-                pair = pairs[min(len(pairs) - 1, x * len(pairs) // width)] if pairs else 0
-                stdscr.addstr(y, x + 2, ch, curses.color_pair(pair) | curses.A_BOLD)
-    tag_x = width + 5
-    if tag_x + len(BANNER_TAG) < w - 1:
-        stdscr.addnstr(1, tag_x, BANNER_TAG, w - 1 - tag_x, dim)
+def find_logo(root: Path, appid: str) -> Path | None:
+    """A logo.png for appid: Steam's library cache, else ours, else download it.
+    If Steam has no logo we leave an empty file, so it isn't asked again."""
+    lc = root / "appcache" / "librarycache"
+    for p in (lc / appid / "logo.png", *(lc / appid).glob("*/logo.png"),
+              lc / f"{appid}_logo.png"):
+        if p.is_file():
+            return p
+    ours = LOGO_DIR / f"{appid}.png"
+    if not ours.exists():
+        import urllib.error
+        import urllib.request
+        try:
+            with urllib.request.urlopen(LOGO_URL.format(appid=appid), timeout=10) as r:
+                data = r.read() if r.headers.get_content_type() == "image/png" else b""
+        except urllib.error.HTTPError:
+            data = b""                            # Steam has no logo for this one
+        except OSError:
+            return None                           # offline etc: try again next run
+        LOGO_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = ours.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(ours)
+    return ours if ours.stat().st_size else None
+
+
+def png_size(path: Path) -> tuple[int, int] | None:
+    """(width, height) from a PNG's IHDR chunk."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(24)
+    except OSError:
+        return None
+    if head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        return None
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+def graphics_supported() -> bool:
+    """Terminals that read kitty graphics from a local file (t=f)."""
+    term = os.environ.get("TERM", "")
+    return bool(os.environ.get("KITTY_WINDOW_ID")) or term in ("xterm-kitty", "xterm-ghostty")
+
+
+class Logos:
+    """Finds (and if need be downloads) logos on a background thread, newest
+    request first, so scrolling quickly through the list never waits on the network."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.paths: dict[str, Path | None] = {}
+        self.want: str | None = None
+        self.cond = threading.Condition()
+        self.enabled = graphics_supported()
+        if self.enabled:
+            threading.Thread(target=self._run, daemon=True).start()
+
+    @property
+    def pending(self) -> bool:
+        return self.want is not None
+
+    def get(self, appid: str) -> Path | None:
+        if appid in self.paths:
+            return self.paths[appid]
+        with self.cond:
+            self.want = appid
+            self.cond.notify()
+        return None
+
+    def _run(self) -> None:
+        while True:
+            with self.cond:
+                while self.want is None:
+                    self.cond.wait()
+                appid = self.want
+            try:
+                path = find_logo(self.root, appid)
+            except OSError:
+                path = None
+            with self.cond:
+                self.paths[appid] = path
+                if self.want == appid:
+                    self.want = None
+
+
+def cell_pixels() -> tuple[float, float]:
+    """Size of one terminal cell in pixels (assumes 1:2 if the terminal won't say)."""
+    import fcntl
+    import struct
+    import termios
+    try:
+        rows, cols, xpix, ypix = struct.unpack(
+            "HHHH", fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\0" * 8))
+        if rows and cols and xpix and ypix:
+            return xpix / cols, ypix / rows
+    except OSError:
+        pass
+    return 10.0, 20.0
+
+
+def _gfx(cmd: str, payload: str = "") -> None:
+    sys.stdout.write(f"\x1b_G{cmd};{payload}\x1b\\")
+
+
+def clear_logo() -> None:
+    _gfx(f"a=d,d=I,i={LOGO_IMAGE_ID},q=2")
+    sys.stdout.flush()
+
+
+def show_logo(path: Path, y0: int, x0: int, avail_h: int, avail_w: int) -> None:
+    """Place the image, scaled to fit the panel and centred, replacing the last one.
+    q=2 keeps kitty from replying, since a reply would arrive as keyboard input."""
+    import base64
+    size = png_size(path)
+    if not size:
+        return clear_logo()
+    cw, ch = cell_pixels()
+    iw, ih = size
+    scale = min(avail_w * cw / iw, avail_h * ch / ih)
+    cols = max(1, min(avail_w, round(iw * scale / cw)))
+    rows = max(1, min(avail_h, round(ih * scale / ch)))
+    y = y0 + (avail_h - rows) // 2
+    x = x0 + (avail_w - cols) // 2
+    sys.stdout.write("\x1b7" + f"\x1b[{y + 1};{x + 1}H")       # save cursor, move
+    _gfx(f"a=d,d=I,i={LOGO_IMAGE_ID},q=2")
+    _gfx(f"a=T,f=100,t=f,i={LOGO_IMAGE_ID},c={cols},r={rows},C=1,q=2",
+         base64.b64encode(str(path).encode()).decode())
+    sys.stdout.write("\x1b8")                                    # restore cursor
+    sys.stdout.flush()
 
 
 def fmt_speed(bps: float | None) -> str:
@@ -713,8 +899,7 @@ def progress_text(g: Game, speed: float | None, width: int) -> str:
 
 
 def tui(stdscr, lib: Library, sort: str, view: str, dry_run: bool = False,
-        banner: bool = True) -> Game | None:
-    curses.curs_set(1)
+        logos: Logos | None = None) -> Game | None:
     curses.use_default_colors()
     try:
         curses.set_escdelay(25)
@@ -725,12 +910,6 @@ def tui(stdscr, lib: Library, sort: str, view: str, dry_run: bool = False,
         curses.init_pair(1, curses.COLOR_CYAN, -1)    # accents
         curses.init_pair(2, curses.COLOR_GREEN, -1)   # installed marker / bar
         curses.init_pair(3, curses.COLOR_YELLOW, -1)  # in progress
-    grad = []
-    if has_color:
-        colours = GRADIENT_256 if curses.COLORS >= 256 else GRADIENT_8
-        for i, c in enumerate(colours):
-            curses.init_pair(10 + i, c, -1)
-            grad.append(10 + i)
     accent = curses.color_pair(1) | curses.A_BOLD if has_color else curses.A_BOLD
     green = curses.color_pair(2) if has_color else curses.A_BOLD
     yellow = curses.color_pair(3) if has_color else curses.A_BOLD
@@ -742,6 +921,10 @@ def tui(stdscr, lib: Library, sort: str, view: str, dry_run: bool = False,
     msg, msg_at = "", 0.0        # transient footer message
     msg_for: str | None = None   # pending install the message is about
     items: list[Game] = []
+    placed = None                # the logo image currently on screen
+    mode = "normal"              # or "filter"
+    help_open = False            # the ? overlay
+    g_pending = False            # first g of gg
 
     def say(text: str, pending_id: str | None = None) -> None:
         nonlocal msg, msg_at, msg_for
@@ -764,8 +947,11 @@ def tui(stdscr, lib: Library, sort: str, view: str, dry_run: bool = False,
             keep = None
         sel = max(0, min(sel, len(items) - 1))
         h, w = stdscr.getmaxyx()
-        y0 = len(BANNER) + 1 if banner and h >= BANNER_MIN_H else 0
-        list_h = max(1, h - 4 - y0)
+        list_h = max(1, h - 4)
+        logo_w = min(LOGO_MAX_W, w - LIST_W - 3)
+        show = bool(logos and logos.enabled and logo_w >= LOGO_MIN_W and items
+                    and not help_open)          # the image would sit above the overlay
+        lw = w - logo_w - 3 if show else w         # width left for the game list
         if sel < top:
             top = sel
         elif sel >= top + list_h:
@@ -778,57 +964,63 @@ def tui(stdscr, lib: Library, sort: str, view: str, dry_run: bool = False,
         title = (f" stui  {len(items)} shown · {n_inst}/{len(lib.games)} installed"
                  + (f" · {n_busy} downloading" if n_busy else "")
                  + f"  sort:{sort}  view:{view} ")
-        if y0:
-            draw_banner(stdscr, w, grad, dim)
-        stdscr.addnstr(y0, 0, title, w - 1, accent)
+        stdscr.addnstr(0, 0, title, w - 1, accent)
         status = lib.status
         if status and len(title) + len(status) + 2 < w:
-            stdscr.addnstr(y0, w - len(status) - 2, status, len(status), dim)
-        cols = _layout(w)
-        name_w, right_w = cols[0], sum(cols[1:]) + 2
-        stdscr.addnstr(y0 + 1, 0, _row(cols, " ", "GAME", "PLAYED", "LAST", "SIZE"),
-                       w - 1, dim | curses.A_UNDERLINE)
+            stdscr.addnstr(0, w - len(status) - 2, status, len(status), dim)
+        stdscr.addnstr(1, 0, _row(lw, " ", "GAME"), lw - 1, dim | curses.A_UNDERLINE)
         for i, g in enumerate(items[top:top + list_h]):
-            idx, y = top + i, y0 + 2 + i
+            idx, y = top + i, 2 + i
             pending = g.appid in lib.pending
             selected = idx == sel
             if g.busy or pending:
                 # progress rows borrow width from the name column
-                bar_w = max(right_w, min(60, w - 26))
-                n_w = max(10, w - bar_w - 6)
+                bar_w = max(16, min(60, lw - 26))
+                n_w = max(10, lw - bar_w - 6)
                 name = g.name if len(g.name) <= n_w else g.name[: n_w - 1] + "…"
                 text = "waiting for you to confirm in Steam…" if pending \
                     else progress_text(g, lib.speeds.get(g.appid), bar_w)
                 line = f" {'◐'} {name:<{n_w}} {text:>{bar_w}}"
                 attr = curses.A_REVERSE if selected else curses.A_NORMAL
-                stdscr.addnstr(y, 0, line.ljust(w - 1), w - 1, attr)
+                stdscr.addnstr(y, 0, line.ljust(lw - 1), lw - 1, attr)
                 if not selected:
                     stdscr.addnstr(y, 1, "◐", 1, yellow)
                     # colour the filled part of the bar
                     start = line.find(BAR_FULL)
                     if start >= 0:
                         end = line.rfind(BAR_FULL) + 1
-                        stdscr.addnstr(y, start, line[start:end], max(0, w - 1 - start), green)
+                        stdscr.addnstr(y, start, line[start:end], max(0, lw - 1 - start), green)
                 continue
-            line = _row(cols, " ", g.name, fmt_hours(g.playtime_min),
-                        fmt_ago(g.last_played, now),
-                        fmt_size(g.size) if g.installed else "-")
+            line = _row(lw, " ", g.name)
             attr = curses.A_NORMAL if g.installed else dim
             if selected:
                 attr = curses.A_REVERSE
-            stdscr.addnstr(y, 0, line.ljust(w - 1), w - 1, attr)
+            stdscr.addnstr(y, 0, line.ljust(lw - 1), lw - 1, attr)
             if g.installed:
                 stdscr.addnstr(y, 1, "●", 1, attr | (0 if selected else green))
         if not items:
-            stdscr.addnstr(y0 + 2, 2, "no matches", w - 3, dim)
-        stdscr.addnstr(h - 2, 0, msg or HELP, w - 1, accent if msg else dim)
-        prompt = "> " + query
-        stdscr.addnstr(h - 1, 0, prompt, w - 1, accent)
+            stdscr.addnstr(2, 2, "no matches", lw - 3, dim)
+        if help_open:
+            draw_keys(stdscr, h, w, accent, dim)
+        stdscr.addnstr(h - 2, 0, msg or HINT[mode], w - 1, accent if msg else dim)
+        prompt = "/" + query if mode == "filter" or query else ""
+        stdscr.addnstr(h - 1, 0, prompt, w - 1, accent if mode == "filter" else dim)
         stdscr.move(h - 1, min(len(prompt), w - 1))
+        try:
+            curses.curs_set(1 if mode == "filter" else 0)
+        except curses.error:
+            pass
         stdscr.refresh()
+        if logos and logos.enabled:
+            # images sit outside curses: (re)place ours only when it changes
+            path = logos.get(items[sel].appid) if show else None
+            want = (path, 1, lw + 2, list_h + 1, logo_w) if path else None
+            if want != placed:
+                show_logo(*want) if want else clear_logo()
+                placed = want
 
         # wake up periodically for the sync thread, download progress and messages
-        stdscr.timeout(150 if lib.sync else 1000)
+        stdscr.timeout(150 if lib.sync or (show and logos.pending) else 1000)
         try:
             ch = stdscr.get_wch()
         except curses.error:
@@ -840,32 +1032,14 @@ def tui(stdscr, lib: Library, sort: str, view: str, dry_run: bool = False,
         if lib.poll() and items:
             keep = items[sel].appid
 
-        if ch in ("\n", "\r", curses.KEY_ENTER):
-            if not items:
-                continue
-            g = items[sel]
-            if g.installed:
-                return g                         # launch (Steam handles pending updates)
-            if g.busy:
-                pct = f" ({g.progress * 100:.0f}%)" if g.progress is not None else ""
-                say(f"{g.name} is still {g.phase}{pct}")
-            elif g.appid in lib.pending:
-                say(f"confirm the install of {g.name} in the Steam window", g.appid)
-            else:
-                if not dry_run:
-                    install(g.appid)
-                lib.pending[g.appid] = time.time()
-                lib.loaded_at = 0                # poll manifests straight away
-                keep = g.appid
-                say(("(dry run) " if dry_run else "")
-                    + f"opened Steam's install dialog for {g.name}. Confirm it there",
-                    g.appid)
+        if help_open or ch == curses.KEY_RESIZE:
+            help_open = False                   # any key closes the overlay
+            placed = None                       # cell size may have changed too
             continue
-        if ch == "\x1b":                       # Esc: clear filter, else quit
-            if query:
-                query, sel = "", 0
-                continue
-            return None
+        was_g, g_pending = g_pending, False
+        half = max(1, list_h // 2)
+
+        # keys that work the same in both modes
         if ch in (curses.KEY_UP, "\x10"):       # ^P
             sel -= 1
         elif ch in (curses.KEY_DOWN, "\x0e"):   # ^N
@@ -887,28 +1061,87 @@ def tui(stdscr, lib: Library, sort: str, view: str, dry_run: bool = False,
             sel = 0
         elif ch == "\x12":                      # ^R re-sync owned games
             lib.start_sync()
-        elif ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
-            query, sel = query[:-1], 0
+
+        elif mode == "filter":
+            if ch in ("\n", "\r", curses.KEY_ENTER, "\x1b"):
+                mode = "normal"                 # keep the filter, like vim's /
+            elif ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                if query:
+                    query, sel = query[:-1], 0
+                else:
+                    mode = "normal"
+            elif ch == "\x15":                  # ^U
+                query, sel = "", 0
+            elif ch == "\x17":                  # ^W delete word
+                query, sel = re.sub(r"\S*\s*$", "", query.rstrip()), 0
+            elif isinstance(ch, str) and ch.isprintable():
+                query, sel = query + ch, 0
+
+        # normal mode
+        elif ch in ("\n", "\r", curses.KEY_ENTER, "l"):
+            if not items:
+                continue
+            g = items[sel]
+            if g.installed:
+                return g                         # launch (Steam handles pending updates)
+            if g.busy:
+                pct = f" ({g.progress * 100:.0f}%)" if g.progress is not None else ""
+                say(f"{g.name} is still {g.phase}{pct}")
+            elif g.appid in lib.pending:
+                say(f"confirm the install of {g.name} in the Steam window", g.appid)
+            else:
+                if not dry_run:
+                    install(g.appid)
+                lib.pending[g.appid] = time.time()
+                lib.loaded_at = 0                # poll manifests straight away
+                keep = g.appid
+                say(("(dry run) " if dry_run else "")
+                    + f"opened Steam's install dialog for {g.name}. Confirm it there",
+                    g.appid)
+        elif ch == "q":
+            return None
+        elif ch == "j":
+            sel += 1
+        elif ch == "k":
+            sel -= 1
+        elif ch == "g":
+            if was_g:
+                sel = 0
+            else:
+                g_pending = True
+        elif ch == "G":
+            sel = len(items) - 1
+        elif ch == "\x04":                      # ^D
+            sel += half
         elif ch == "\x15":                      # ^U
+            sel -= half
+        elif ch == "\x06":                      # ^F
+            sel += list_h
+        elif ch == "\x02":                      # ^B
+            sel -= list_h
+        elif ch == "/":
+            mode, query, sel = "filter", "", 0
+        elif ch in ("i", "a"):
+            mode = "filter"
+        elif ch == "\x1b":                      # Esc: clear the filter
             query, sel = "", 0
-        elif ch == "\x17":                      # ^W delete word
-            query, sel = re.sub(r"\S*\s*$", "", query.rstrip()), 0
-        elif ch == curses.KEY_RESIZE:
-            pass
-        elif isinstance(ch, str) and ch.isprintable():
-            query, sel = query + ch, 0
+        elif ch in ("s", "S"):
+            step = -1 if ch == "S" else 1
+            sort = sort_names[(sort_names.index(sort) + step) % len(sort_names)]
+            sel = 0
+        elif ch == "t":
+            view = VIEWS[(VIEWS.index(view) + 1) % len(VIEWS)]
+            sel = 0
+        elif ch == "r":
+            lib.start_sync()
+        elif ch == "?":
+            help_open = True
 
 
-def _layout(w: int) -> tuple[int, int, int, int]:
-    played, last, size = 8, 10, 7
-    name = max(10, w - played - last - size - 8)
-    return name, played, last, size
-
-
-def _row(cols, mark, name, played, last, size) -> str:
-    n, p, l, s = cols
+def _row(w: int, mark: str, name: str) -> str:
+    n = max(10, w - 5)
     name = name if len(name) <= n else name[: n - 1] + "…"
-    return f" {mark} {name:<{n}} {played:>{p}} {last:>{l}} {size:>{s}}"
+    return f" {mark} {name}"
 
 
 # --------------------------------------------------------------------------- #
@@ -930,8 +1163,6 @@ def main() -> int:
     ap.add_argument("--set-key", metavar="KEY",
                     help="save a Steam Web API key (https://steamcommunity.com/dev/apikey)")
     ap.add_argument("--steam-root", help="Steam install dir (default: auto-detect)")
-    ap.add_argument("-B", "--no-banner", action="store_true",
-                    help="hide the wordmark (also: STUI_NO_BANNER=1)")
     ap.add_argument("-n", "--dry-run", action="store_true",
                     help="print what would happen instead of doing it")
     args = ap.parse_args()
@@ -987,8 +1218,16 @@ def main() -> int:
         game = hits[0]
     else:
         os.environ.setdefault("ESCDELAY", "25")
-        banner = not (args.no_banner or os.environ.get("STUI_NO_BANNER"))
-        game = curses.wrapper(tui, lib, args.sort, view, args.dry_run, banner)
+        logos = Logos(root)
+
+        def run(stdscr):
+            try:
+                return tui(stdscr, lib, args.sort, view, args.dry_run, logos)
+            finally:
+                if logos.enabled:
+                    clear_logo()        # before curses leaves the alternate screen
+
+        game = curses.wrapper(run)
         if not game:
             return 0
 
