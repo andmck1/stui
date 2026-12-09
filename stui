@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""stui - a tiny terminal launcher for your installed Steam games.
+
+Reads the local Steam library (libraryfolders.vdf + appmanifest_*.acf), pulls
+playtime / last-played from userdata, and launches via steam://rungameid/<id>.
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+# --------------------------------------------------------------------------- #
+# VDF (Valve KeyValues) parsing
+# --------------------------------------------------------------------------- #
+
+_TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|([{}])|([^\s"{}]+)|//[^\n]*|\s+')
+
+
+def parse_vdf(text: str) -> dict:
+    """Parse text KeyValues into nested dicts. Keys are kept as-is."""
+    root: dict = {}
+    stack = [root]
+    key = None
+    for m in _TOKEN.finditer(text):
+        quoted, brace, bare = m.groups()
+        if brace == "{":
+            new: dict = {}
+            if key is not None:
+                stack[-1][key] = new
+            stack.append(new)
+            key = None
+        elif brace == "}":
+            if len(stack) > 1:
+                stack.pop()
+            key = None
+        elif quoted is not None or bare is not None:
+            tok = quoted if quoted is not None else bare
+            if quoted is not None:
+                tok = tok.replace('\\"', '"').replace("\\\\", "\\")
+            if key is None:
+                key = tok
+            else:
+                stack[-1][key] = tok
+                key = None
+    return root
+
+
+def ci_get(d: dict, *keys: str):
+    """Case-insensitive nested lookup (Steam is inconsistent about key case)."""
+    cur = d
+    for k in keys:
+        if not isinstance(cur, dict):
+            return None
+        lk = k.lower()
+        cur = next((v for kk, v in cur.items() if kk.lower() == lk), None)
+    return cur
+
+
+def read_vdf(path: Path) -> dict:
+    try:
+        return parse_vdf(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return {}
+
+
+# --------------------------------------------------------------------------- #
+# Library discovery
+# --------------------------------------------------------------------------- #
+
+STEAM_ROOT_CANDIDATES = [
+    "~/.steam/steam",
+    "~/.local/share/Steam",
+    "~/.steam/root",
+    "~/.var/app/com.valvesoftware.Steam/.local/share/Steam",  # flatpak
+]
+
+# Tools that show up as "installed apps" but aren't games.
+NOT_GAMES = re.compile(
+    r"^(Proton\b|Steam Linux Runtime|Steamworks Common Redistributables"
+    r"|SteamVR\b|Steamworks SDK)",
+    re.I,
+)
+
+
+@dataclass
+class Game:
+    appid: str
+    name: str
+    size: int = 0
+    last_played: int = 0
+    playtime_min: int = 0
+    library: str = ""
+
+
+def find_steam_root(override: str | None = None) -> Path | None:
+    cands = [override] if override else []
+    cands += [os.environ.get("STEAM_ROOT", "")] + STEAM_ROOT_CANDIDATES
+    for c in cands:
+        if not c:
+            continue
+        p = Path(c).expanduser()
+        if (p / "steamapps").is_dir() or (p / "config" / "libraryfolders.vdf").is_file():
+            return p.resolve()
+    return None
+
+
+def library_paths(root: Path) -> list[Path]:
+    paths = [root]
+    for vdf in (root / "steamapps" / "libraryfolders.vdf",
+                root / "config" / "libraryfolders.vdf"):
+        data = ci_get(read_vdf(vdf), "libraryfolders") or {}
+        for entry in data.values():
+            p = entry.get("path") if isinstance(entry, dict) else entry
+            if isinstance(p, str) and p:
+                paths.append(Path(p))
+    seen, out = set(), []
+    for p in paths:
+        try:
+            rp = p.expanduser().resolve()
+        except OSError:
+            continue
+        if rp not in seen and (rp / "steamapps").is_dir():
+            seen.add(rp)
+            out.append(rp)
+    return out
+
+
+def user_stats(root: Path) -> dict[str, tuple[int, int]]:
+    """appid -> (last_played, playtime_minutes), merged across local users."""
+    stats: dict[str, tuple[int, int]] = {}
+    for cfg in (root / "userdata").glob("*/config/localconfig.vdf"):
+        apps = ci_get(read_vdf(cfg), "UserLocalConfigStore", "Software",
+                      "Valve", "Steam", "apps") or {}
+        for appid, info in apps.items():
+            if not isinstance(info, dict):
+                continue
+            lp = _int(ci_get(info, "LastPlayed"))
+            pt = _int(ci_get(info, "Playtime"))
+            olp, opt = stats.get(appid, (0, 0))
+            stats[appid] = (max(lp, olp), max(pt, opt))
+    return stats
+
+
+def _int(v) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+def load_games(root: Path, include_tools: bool = False) -> list[Game]:
+    stats = user_stats(root)
+    games: dict[str, Game] = {}
+    for lib in library_paths(root):
+        for acf in (lib / "steamapps").glob("appmanifest_*.acf"):
+            st = ci_get(read_vdf(acf), "AppState") or {}
+            appid = st.get("appid") or acf.stem.split("_", 1)[-1]
+            name = st.get("name") or f"App {appid}"
+            if not include_tools and NOT_GAMES.search(name):
+                continue
+            lp, pt = stats.get(appid, (0, 0))
+            lp = max(lp, _int(st.get("LastPlayed")))
+            games[appid] = Game(appid, name, _int(st.get("SizeOnDisk")),
+                                lp, pt, str(lib))
+    return list(games.values())
+
+
+def launch(appid: str) -> None:
+    cmd = ["steam", f"steam://rungameid/{appid}"]
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+# --------------------------------------------------------------------------- #
+# Formatting / filtering
+# --------------------------------------------------------------------------- #
+
+def fmt_size(n: int) -> str:
+    if n <= 0:
+        return "-"
+    for unit in ("B", "K", "M", "G", "T"):
+        if n < 1024 or unit == "T":
+            return f"{n:.0f}{unit}" if unit in "BK" else f"{n:.1f}{unit}"
+        n /= 1024
+    return "-"
+
+
+def fmt_hours(minutes: int) -> str:
+    if minutes <= 0:
+        return "-"
+    return f"{minutes / 60:.1f}h" if minutes < 6000 else f"{minutes // 60}h"
+
+
+def fmt_ago(ts: int, now: float | None = None) -> str:
+    if ts <= 0:
+        return "never"
+    d = (now or time.time()) - ts
+    for secs, unit in ((86400 * 365, "y"), (86400 * 30, "mo"), (86400 * 7, "w"),
+                       (86400, "d"), (3600, "h"), (60, "m")):
+        if d >= secs:
+            return f"{int(d // secs)}{unit} ago"
+    return "just now"
+
+
+def fuzzy_score(query: str, text: str) -> int | None:
+    """Subsequence match; higher is better. None if no match."""
+    if not query:
+        return 0
+    q, t = query.lower(), text.lower()
+    if q in t:
+        return 1000 - t.index(q) - len(t) // 10
+    score, pos, prev = 0, 0, -2
+    for ch in q:
+        i = t.find(ch, pos)
+        if i < 0:
+            return None
+        score += 10 if i == prev + 1 else 0
+        score += 5 if i == 0 or not t[i - 1].isalnum() else 0
+        score -= i - pos
+        prev, pos = i, i + 1
+    return score
+
+
+SORTS = {
+    "recent":   lambda g: (-g.last_played, g.name.lower()),
+    "name":     lambda g: g.name.lower(),
+    "playtime": lambda g: (-g.playtime_min, g.name.lower()),
+    "size":     lambda g: (-g.size, g.name.lower()),
+}
+
+
+def filtered(games: list[Game], query: str, sort: str) -> list[Game]:
+    base = sorted(games, key=SORTS[sort])
+    if not query:
+        return base
+    scored = [(fuzzy_score(query, g.name), i, g) for i, g in enumerate(base)]
+    return [g for s, i, g in sorted((x for x in scored if x[0] is not None),
+                                    key=lambda x: (-x[0], x[1]))]
+
+
+# --------------------------------------------------------------------------- #
+# TUI
+# --------------------------------------------------------------------------- #
+
+HELP = "type to filter  ↑↓/^N^P move  ⏎ launch  Tab sort  ^U clear  Esc quit"
+
+
+def tui(stdscr, games: list[Game], sort: str) -> str | None:
+    curses.curs_set(1)
+    curses.use_default_colors()
+    try:
+        curses.set_escdelay(25)
+    except AttributeError:
+        pass
+    has_color = curses.has_colors()
+    if has_color:
+        curses.init_pair(1, curses.COLOR_CYAN, -1)    # accents
+        curses.init_pair(2, -1, -1)                   # dim fallback
+    accent = curses.color_pair(1) | curses.A_BOLD if has_color else curses.A_BOLD
+    dim = curses.A_DIM
+
+    sort_names = list(SORTS)
+    query, sel, top = "", 0, 0
+    now = time.time()
+
+    while True:
+        items = filtered(games, query, sort)
+        sel = max(0, min(sel, len(items) - 1))
+        h, w = stdscr.getmaxyx()
+        list_h = max(1, h - 4)
+        if sel < top:
+            top = sel
+        elif sel >= top + list_h:
+            top = sel - list_h + 1
+
+        stdscr.erase()
+        # header
+        title = f" stui  {len(items)}/{len(games)}  sort:{sort} "
+        stdscr.addnstr(0, 0, title, w - 1, accent)
+        # column headings
+        cols = _layout(w)
+        hdr = _row(cols, "GAME", "PLAYED", "LAST", "SIZE")
+        stdscr.addnstr(1, 0, hdr, w - 1, dim | curses.A_UNDERLINE)
+        # rows
+        for i, g in enumerate(items[top:top + list_h]):
+            idx = top + i
+            line = _row(cols, g.name, fmt_hours(g.playtime_min),
+                        fmt_ago(g.last_played, now), fmt_size(g.size))
+            attr = curses.A_REVERSE if idx == sel else curses.A_NORMAL
+            stdscr.addnstr(2 + i, 0, line.ljust(w - 1), w - 1, attr)
+        if not items:
+            stdscr.addnstr(2, 2, "no matches", w - 3, dim)
+        # footer
+        stdscr.addnstr(h - 2, 0, HELP, w - 1, dim)
+        prompt = "> " + query
+        stdscr.addnstr(h - 1, 0, prompt, w - 1, accent)
+        stdscr.move(h - 1, min(len(prompt), w - 1))
+        stdscr.refresh()
+
+        try:
+            ch = stdscr.get_wch()
+        except curses.error:
+            continue
+        except KeyboardInterrupt:
+            return None
+
+        if ch in ("\n", "\r", curses.KEY_ENTER):
+            return items[sel].appid if items else None
+        if ch == "\x1b":                       # Esc: clear filter, else quit
+            if query:
+                query, sel = "", 0
+                continue
+            return None
+        if ch in (curses.KEY_UP, "\x10"):       # ^P
+            sel -= 1
+        elif ch in (curses.KEY_DOWN, "\x0e"):   # ^N
+            sel += 1
+        elif ch == curses.KEY_PPAGE:
+            sel -= list_h
+        elif ch == curses.KEY_NPAGE:
+            sel += list_h
+        elif ch == curses.KEY_HOME:
+            sel = 0
+        elif ch == curses.KEY_END:
+            sel = len(items) - 1
+        elif ch in ("\t", curses.KEY_BTAB):
+            step = -1 if ch == curses.KEY_BTAB else 1
+            sort = sort_names[(sort_names.index(sort) + step) % len(sort_names)]
+            sel = 0
+        elif ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+            query, sel = query[:-1], 0
+        elif ch == "\x15":                      # ^U
+            query, sel = "", 0
+        elif ch == "\x17":                      # ^W delete word
+            query, sel = re.sub(r"\S*\s*$", "", query.rstrip()), 0
+        elif ch == curses.KEY_RESIZE:
+            pass
+        elif isinstance(ch, str) and ch.isprintable():
+            query, sel = query + ch, 0
+
+
+def _layout(w: int) -> tuple[int, int, int, int]:
+    played, last, size = 8, 10, 7
+    name = max(10, w - played - last - size - 6)
+    return name, played, last, size
+
+
+def _row(cols, name, played, last, size) -> str:
+    n, p, l, s = cols
+    name = name if len(name) <= n else name[: n - 1] + "…"
+    return f" {name:<{n}} {played:>{p}} {last:>{l}} {size:>{s}}"
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="stui", description="Launch installed Steam games.")
+    ap.add_argument("query", nargs="*", help="launch the best match directly (no TUI)")
+    ap.add_argument("-l", "--list", action="store_true", help="print the library and exit")
+    ap.add_argument("-s", "--sort", choices=list(SORTS), default="recent")
+    ap.add_argument("-a", "--all", action="store_true",
+                    help="include Proton, runtimes and other tools")
+    ap.add_argument("--steam-root", help="Steam install dir (default: auto-detect)")
+    ap.add_argument("-n", "--dry-run", action="store_true",
+                    help="print what would be launched instead of launching")
+    args = ap.parse_args()
+
+    root = find_steam_root(args.steam_root)
+    if not root:
+        print("stui: couldn't find a Steam install (try --steam-root)", file=sys.stderr)
+        return 1
+    games = load_games(root, include_tools=args.all)
+    if not games:
+        print(f"stui: no installed games found under {root}", file=sys.stderr)
+        return 1
+
+    if args.list:
+        now = time.time()
+        for g in filtered(games, " ".join(args.query), args.sort):
+            print(f"{g.appid:>10}  {fmt_hours(g.playtime_min):>7}  "
+                  f"{fmt_ago(g.last_played, now):>10}  {fmt_size(g.size):>7}  {g.name}")
+        return 0
+
+    if args.query:
+        hits = filtered(games, " ".join(args.query), args.sort)
+        if not hits:
+            print("stui: no match", file=sys.stderr)
+            return 1
+        appid, name = hits[0].appid, hits[0].name
+    else:
+        os.environ.setdefault("ESCDELAY", "25")
+        appid = curses.wrapper(tui, games, args.sort)
+        if not appid:
+            return 0
+        name = next(g.name for g in games if g.appid == appid)
+
+    if args.dry_run:
+        print(f"would launch {name} ({appid})")
+    else:
+        print(f"launching {name} ({appid})")
+        launch(appid)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
