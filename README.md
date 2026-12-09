@@ -14,7 +14,7 @@ does the real work, so DRM, Proton, cloud saves and the overlay behave as normal
 ```sh
 stui                 # interactive picker
 stui hades           # launch (or install) the best match directly
-stui -l              # list the library (● = installed)
+stui -l              # list the library (● installed, ◐ downloading)
 stui -l -s playtime  # ...sorted by playtime (recent | name | playtime | size)
 stui -i / -u         # only installed / only uninstalled
 stui -r              # re-fetch owned games now
@@ -27,14 +27,30 @@ stui -n              # dry run: print instead of launching/installing
 | type | fuzzy filter |
 | `↑` `↓` / `Ctrl-N` `Ctrl-P` | move |
 | `PgUp` `PgDn` `Home` `End` | jump |
-| `Enter` | play if installed, otherwise open Steam's install dialog |
+| `Enter` | play if installed, otherwise open Steam's install dialog (stui stays open to show progress) |
 | `Tab` / `Shift-Tab` | cycle sort |
 | `Ctrl-T` | cycle view: all / installed / not installed |
 | `Ctrl-R` | re-sync owned games |
 | `Ctrl-U` / `Ctrl-W` | clear filter / delete word |
 | `Esc` | clear filter, or quit if empty |
 
-Uninstalled games are dimmed. Installed ones have a `●`.
+Uninstalled games are dimmed and installed ones have a `●`.
+
+## Install progress
+
+Press Enter on an uninstalled game and stui opens Steam's install dialog. stui
+stays open while you confirm the install there, then shows a progress bar on
+that row until the game is ready to play:
+
+```
+ ◐ Hollow Knight      downloading ███████░░░░░░░░░  40%   5.6G/14.0G   18.2M/s
+```
+
+stui reads progress from the game's `appmanifest_<id>.acf`
+(`BytesDownloaded`/`BytesToDownload`, `BytesStaged`/`BytesToStage`,
+`StateFlags`), so it also shows updates and installs started from Steam itself,
+and paused or queued downloads. Steam saves these numbers every few seconds,
+so the bar moves in steps. If you close stui, the download carries on in Steam.
 
 ## Uninstalled games (Steam Web API key)
 

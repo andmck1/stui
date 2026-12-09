@@ -93,6 +93,23 @@ NOT_GAMES = re.compile(
 )
 
 
+# appmanifest StateFlags bits (EAppState)
+F_UPDATE_REQUIRED = 2
+F_FULLY_INSTALLED = 4
+F_UPDATE_RUNNING = 256
+F_UPDATE_PAUSED = 512
+F_UPDATE_STARTED = 1024
+F_UNINSTALLING = 2048
+F_VALIDATING = 131072
+F_PREALLOCATING = 524288
+F_DOWNLOADING = 1048576
+F_STAGING = 2097152
+F_COMMITTING = 4194304
+F_BUSY = (F_UPDATE_REQUIRED | F_UPDATE_RUNNING | F_UPDATE_PAUSED | F_UPDATE_STARTED
+          | F_UNINSTALLING | F_VALIDATING | F_PREALLOCATING | F_DOWNLOADING
+          | F_STAGING | F_COMMITTING)
+
+
 @dataclass
 class Game:
     appid: str
@@ -101,7 +118,49 @@ class Game:
     last_played: int = 0
     playtime_min: int = 0
     library: str = ""
-    installed: bool = True
+    local: bool = True               # has an appmanifest (installed or downloading)
+    flags: int = F_FULLY_INSTALLED   # StateFlags
+    dl_done: int = 0
+    dl_total: int = 0
+    stage_done: int = 0
+    stage_total: int = 0
+
+    @property
+    def installed(self) -> bool:
+        return self.local and bool(self.flags & F_FULLY_INSTALLED)
+
+    @property
+    def busy(self) -> bool:
+        """Downloading / installing / updating / queued. Finished games keep
+        stale Bytes* fields, so only StateFlags are trusted here."""
+        return self.local and (not self.flags & F_FULLY_INSTALLED
+                               or bool(self.flags & F_BUSY))
+
+    @property
+    def progress(self) -> float | None:
+        total = self.dl_total + self.stage_total
+        if total <= 0:
+            return None
+        return min(1.0, (self.dl_done + self.stage_done) / total)
+
+    @property
+    def phase(self) -> str:
+        f = self.flags
+        if f & F_UNINSTALLING:
+            return "uninstalling"
+        if f & F_UPDATE_PAUSED:
+            return "paused"
+        if f & F_VALIDATING:
+            return "verifying"
+        if f & F_PREALLOCATING:
+            return "allocating"
+        if self.dl_total and self.dl_done < self.dl_total:
+            return "updating" if self.installed else "downloading"
+        if self.stage_total and self.stage_done < self.stage_total:
+            return "installing"
+        if f & F_COMMITTING:
+            return "finishing"
+        return "queued" if not f & F_UPDATE_STARTED else "starting"
 
 
 def find_steam_root(override: str | None = None) -> Path | None:
@@ -160,8 +219,10 @@ def _int(v) -> int:
         return 0
 
 
-def load_games(root: Path, include_tools: bool = False) -> list[Game]:
-    stats = user_stats(root)
+def load_games(root: Path, include_tools: bool = False,
+               stats: dict[str, tuple[int, int]] | None = None) -> list[Game]:
+    if stats is None:
+        stats = user_stats(root)
     games: dict[str, Game] = {}
     for lib in library_paths(root):
         for acf in (lib / "steamapps").glob("appmanifest_*.acf"):
@@ -172,8 +233,13 @@ def load_games(root: Path, include_tools: bool = False) -> list[Game]:
                 continue
             lp, pt = stats.get(appid, (0, 0))
             lp = max(lp, _int(st.get("LastPlayed")))
-            games[appid] = Game(appid, name, _int(st.get("SizeOnDisk")),
-                                lp, pt, str(lib))
+            flags = _int(st.get("StateFlags")) if "StateFlags" in st else F_FULLY_INSTALLED
+            games[appid] = Game(appid, name, _int(st.get("SizeOnDisk")), lp, pt, str(lib),
+                                local=True, flags=flags,
+                                dl_done=_int(st.get("BytesDownloaded")),
+                                dl_total=_int(st.get("BytesToDownload")),
+                                stage_done=_int(st.get("BytesStaged")),
+                                stage_total=_int(st.get("BytesToStage")))
     return list(games.values())
 
 
@@ -276,7 +342,7 @@ def merge_owned(installed: list[Game], owned: list[dict]) -> list[Game]:
             g.last_played, g.playtime_min = max(g.last_played, lp), max(g.playtime_min, pt)
         else:
             by_id[appid] = Game(appid, o.get("name") or f"App {appid}", 0, lp, pt,
-                                installed=False)
+                                local=False, flags=0)
     return list(by_id.values())
 
 
@@ -401,8 +467,16 @@ def filtered(games: list[Game], query: str, sort: str, view: str = "all") -> lis
 # --------------------------------------------------------------------------- #
 
 class Library:
+    PENDING_TIMEOUT = 300  # seconds to wait for the user to confirm in Steam
+
     def __init__(self, root: Path, include_tools: bool = False, refresh: bool = False):
-        self.installed = load_games(root, include_tools)
+        self.root, self.include_tools = root, include_tools
+        self.stats = user_stats(root)  # localconfig.vdf can be large: read once
+        self.installed = load_games(root, include_tools, self.stats)
+        self.loaded_at = time.time()
+        self.speeds: dict[str, float] = {}             # appid -> bytes/s (smoothed)
+        self._samples: dict[str, tuple[float, int]] = {}
+        self.pending: dict[str, float] = {}            # install requested, no manifest yet
         self.key, self.sid = api_key(), steam_id(root)
         self.owned: list[dict] = []
         self.fetched = 0.0
@@ -417,6 +491,43 @@ class Library:
     def _merge(self) -> None:
         self.games = merge_owned(self.installed, self.owned) if self.owned \
             else list(self.installed)
+
+    def reload_local(self) -> list[Game]:
+        """Re-read appmanifests (cheap). Returns games that just finished installing."""
+        before = {g.appid: g for g in self.installed}
+        self.installed = load_games(self.root, self.include_tools, self.stats)
+        now = time.time()
+        self.loaded_at = now
+        finished = []
+        for g in self.installed:
+            self.pending.pop(g.appid, None)
+            old = before.get(g.appid)
+            if old and old.busy and not g.busy and g.installed:
+                finished.append(g)
+            if not g.busy:
+                self.speeds.pop(g.appid, None)
+                self._samples.pop(g.appid, None)
+                continue
+            done = g.dl_done + g.stage_done
+            prev = self._samples.get(g.appid)
+            if prev is None or done < prev[1]:
+                self._samples[g.appid] = (now, done)
+            elif done > prev[1]:
+                rate = (done - prev[1]) / max(now - prev[0], 0.001)
+                old_rate = self.speeds.get(g.appid)
+                self.speeds[g.appid] = rate if old_rate is None else 0.6 * rate + 0.4 * old_rate
+                self._samples[g.appid] = (now, done)
+            elif now - prev[0] > 20:        # no progress written for a while
+                self.speeds.pop(g.appid, None)
+        for appid, t in list(self.pending.items()):
+            if now - t > self.PENDING_TIMEOUT:
+                del self.pending[appid]
+        self._merge()
+        return finished
+
+    @property
+    def active(self) -> bool:
+        return bool(self.pending) or any(g.busy for g in self.installed)
 
     def start_sync(self) -> None:
         if self.key and self.sid and not self.sync:
@@ -458,9 +569,35 @@ class Library:
 # --------------------------------------------------------------------------- #
 
 HELP = "⏎ play/install  ↑↓ ^N^P move  Tab sort  ^T view  ^R sync  ^U clear  Esc quit"
+BAR_FULL, BAR_EMPTY = "█", "░"
 
 
-def tui(stdscr, lib: Library, sort: str, view: str) -> Game | None:
+def fmt_speed(bps: float | None) -> str:
+    return f"{fmt_size(int(bps))}/s" if bps else ""
+
+
+def progress_text(g: Game, speed: float | None, width: int) -> str:
+    """'downloading  ████░░░░  48%   3.4G/7.1G   18.2M/s' in a fixed-width layout,
+    so the bar doesn't jump around as phases and numbers change."""
+    pct = g.progress
+    if pct is None:
+        return g.phase[:width]
+    label = f"{g.phase:<12}"
+    tail = f" {pct * 100:3.0f}%"
+    done = g.dl_done + g.stage_done
+    sizes = f" {fmt_size(done) if done else '0B':>6}/{fmt_size(g.dl_total + g.stage_total):<6}"
+    spd = f" {fmt_speed(speed) if g.phase != 'paused' else '':>9}"
+    for parts in ((label, sizes, spd), (label, "", spd), (label, "", ""), ("", "", "")):
+        bar_w = width - sum(map(len, parts)) - len(tail)
+        if bar_w >= 8 or parts == ("", "", ""):
+            break
+    bar_w = max(4, bar_w)
+    filled = int(round(pct * bar_w))
+    lab, sz, sp = parts
+    return f"{lab}{BAR_FULL * filled}{BAR_EMPTY * (bar_w - filled)}{tail}{sz}{sp}"[:width]
+
+
+def tui(stdscr, lib: Library, sort: str, view: str, dry_run: bool = False) -> Game | None:
     curses.curs_set(1)
     curses.use_default_colors()
     try:
@@ -470,17 +607,35 @@ def tui(stdscr, lib: Library, sort: str, view: str) -> Game | None:
     has_color = curses.has_colors()
     if has_color:
         curses.init_pair(1, curses.COLOR_CYAN, -1)    # accents
-        curses.init_pair(2, curses.COLOR_GREEN, -1)   # installed marker
+        curses.init_pair(2, curses.COLOR_GREEN, -1)   # installed marker / bar
+        curses.init_pair(3, curses.COLOR_YELLOW, -1)  # in progress
     accent = curses.color_pair(1) | curses.A_BOLD if has_color else curses.A_BOLD
-    mark_attr = curses.color_pair(2) if has_color else curses.A_BOLD
+    green = curses.color_pair(2) if has_color else curses.A_BOLD
+    yellow = curses.color_pair(3) if has_color else curses.A_BOLD
     dim = curses.A_DIM
 
     sort_names = list(SORTS)
     query, sel, top = "", 0, 0
-    keep: str | None = None  # appid to keep selected across list rebuilds
+    keep: str | None = None      # appid to keep selected across list rebuilds
+    msg, msg_at = "", 0.0        # transient footer message
+    msg_for: str | None = None   # pending install the message is about
+    items: list[Game] = []
+
+    def say(text: str, pending_id: str | None = None) -> None:
+        nonlocal msg, msg_at, msg_for
+        msg, msg_at, msg_for = text, time.time(), pending_id
 
     while True:
         now = time.time()
+        # re-read manifests: every second while something is downloading, else every 3s
+        if now - lib.loaded_at >= (1 if lib.active else 3):
+            cur = items[sel].appid if items else None
+            for g in lib.reload_local():
+                say(f"✓ {g.name} installed. ⏎ to play")
+            keep = keep or cur
+        if msg and (now - msg_at > 8 or (msg_for and msg_for not in lib.pending)):
+            msg, msg_for = "", None
+
         items = filtered(lib.games, query, sort, view)
         if keep is not None:
             sel = next((i for i, g in enumerate(items) if g.appid == keep), sel)
@@ -495,38 +650,60 @@ def tui(stdscr, lib: Library, sort: str, view: str) -> Game | None:
         top = max(0, min(top, max(0, len(items) - list_h)))
 
         stdscr.erase()
-        # header: counts/sort/view on the left, sync status on the right
         n_inst = sum(g.installed for g in lib.games)
+        n_busy = sum(g.busy for g in lib.games) + len(lib.pending)
         title = (f" stui  {len(items)} shown · {n_inst}/{len(lib.games)} installed"
-                 f"  sort:{sort}  view:{view} ")
+                 + (f" · {n_busy} downloading" if n_busy else "")
+                 + f"  sort:{sort}  view:{view} ")
         stdscr.addnstr(0, 0, title, w - 1, accent)
         status = lib.status
         if status and len(title) + len(status) + 2 < w:
             stdscr.addnstr(0, w - len(status) - 2, status, len(status), dim)
         cols = _layout(w)
+        name_w, right_w = cols[0], sum(cols[1:]) + 2
         stdscr.addnstr(1, 0, _row(cols, " ", "GAME", "PLAYED", "LAST", "SIZE"),
                        w - 1, dim | curses.A_UNDERLINE)
         for i, g in enumerate(items[top:top + list_h]):
-            idx = top + i
+            idx, y = top + i, 2 + i
+            pending = g.appid in lib.pending
+            selected = idx == sel
+            if g.busy or pending:
+                # progress rows borrow width from the name column
+                bar_w = max(right_w, min(60, w - 26))
+                n_w = max(10, w - bar_w - 6)
+                name = g.name if len(g.name) <= n_w else g.name[: n_w - 1] + "…"
+                text = "waiting for you to confirm in Steam…" if pending \
+                    else progress_text(g, lib.speeds.get(g.appid), bar_w)
+                line = f" {'◐'} {name:<{n_w}} {text:>{bar_w}}"
+                attr = curses.A_REVERSE if selected else curses.A_NORMAL
+                stdscr.addnstr(y, 0, line.ljust(w - 1), w - 1, attr)
+                if not selected:
+                    stdscr.addnstr(y, 1, "◐", 1, yellow)
+                    # colour the filled part of the bar
+                    start = line.find(BAR_FULL)
+                    if start >= 0:
+                        end = line.rfind(BAR_FULL) + 1
+                        stdscr.addnstr(y, start, line[start:end], max(0, w - 1 - start), green)
+                continue
             line = _row(cols, " ", g.name, fmt_hours(g.playtime_min),
                         fmt_ago(g.last_played, now),
                         fmt_size(g.size) if g.installed else "-")
             attr = curses.A_NORMAL if g.installed else dim
-            if idx == sel:
+            if selected:
                 attr = curses.A_REVERSE
-            stdscr.addnstr(2 + i, 0, line.ljust(w - 1), w - 1, attr)
+            stdscr.addnstr(y, 0, line.ljust(w - 1), w - 1, attr)
             if g.installed:
-                stdscr.addnstr(2 + i, 1, "●", 1, attr | (0 if idx == sel else mark_attr))
+                stdscr.addnstr(y, 1, "●", 1, attr | (0 if selected else green))
         if not items:
             stdscr.addnstr(2, 2, "no matches", w - 3, dim)
-        stdscr.addnstr(h - 2, 0, HELP, w - 1, dim)
+        stdscr.addnstr(h - 2, 0, msg or HELP, w - 1, accent if msg else dim)
         prompt = "> " + query
         stdscr.addnstr(h - 1, 0, prompt, w - 1, accent)
         stdscr.move(h - 1, min(len(prompt), w - 1))
         stdscr.refresh()
 
-        # poll for the background sync while it runs; otherwise block on input
-        stdscr.timeout(150 if lib.sync else -1)
+        # wake up periodically for the sync thread, download progress and messages
+        stdscr.timeout(150 if lib.sync else 1000)
         try:
             ch = stdscr.get_wch()
         except curses.error:
@@ -539,7 +716,26 @@ def tui(stdscr, lib: Library, sort: str, view: str) -> Game | None:
             keep = items[sel].appid
 
         if ch in ("\n", "\r", curses.KEY_ENTER):
-            return items[sel] if items else None
+            if not items:
+                continue
+            g = items[sel]
+            if g.installed:
+                return g                         # launch (Steam handles pending updates)
+            if g.busy:
+                pct = f" ({g.progress * 100:.0f}%)" if g.progress is not None else ""
+                say(f"{g.name} is still {g.phase}{pct}")
+            elif g.appid in lib.pending:
+                say(f"confirm the install of {g.name} in the Steam window", g.appid)
+            else:
+                if not dry_run:
+                    install(g.appid)
+                lib.pending[g.appid] = time.time()
+                lib.loaded_at = 0                # poll manifests straight away
+                keep = g.appid
+                say(("(dry run) " if dry_run else "")
+                    + f"opened Steam's install dialog for {g.name}. Confirm it there",
+                    g.appid)
+            continue
         if ch == "\x1b":                       # Esc: clear filter, else quit
             if query:
                 query, sel = "", 0
@@ -648,6 +844,9 @@ def main() -> int:
     if args.list:
         now = time.time()
         for g in filtered(lib.games, " ".join(args.query), args.sort, view):
+            if g.busy:
+                print(f"◐ {g.appid:>10}  {progress_text(g, None, 36):<37}  {g.name}")
+                continue
             print(f"{'●' if g.installed else ' '} {g.appid:>10}  "
                   f"{fmt_hours(g.playtime_min):>7}  {fmt_ago(g.last_played, now):>10}  "
                   f"{fmt_size(g.size) if g.installed else '-':>7}  {g.name}")
@@ -661,10 +860,13 @@ def main() -> int:
         game = hits[0]
     else:
         os.environ.setdefault("ESCDELAY", "25")
-        game = curses.wrapper(tui, lib, args.sort, view)
+        game = curses.wrapper(tui, lib, args.sort, view, args.dry_run)
         if not game:
             return 0
 
+    if game.busy and not game.installed:
+        print(f"{game.name}: {progress_text(game, None, 40)}")
+        return 0
     verb = "launch" if game.installed else "install"
     if args.dry_run:
         print(f"would {verb} {game.name} ({game.appid})")
